@@ -38,6 +38,44 @@ LOCAL_SRC_FILES := init.recovery.service22.rc
 include $(BUILD_PREBUILT)
 """
 
+PARTITION = r'''#include <android-base/properties.h>
+#include <libsnapshot/snapshot.h>
+
+bool TWPartition::Wipe_Encryption() {
+	bool ret = false;
+	if (TWFunc::Block_Operations_Until_Reboot())
+		return false;
+#ifdef OF_FORCE_DATA_FORMAT_EXT4
+	const std::string the_wipe_fs = "ext4";
+#else
+	const std::string the_wipe_fs = Fstab_File_System;
+#endif
+	BasePartition* base_partition = make_partition();
+
+	if (!base_partition->PreWipeEncryption())
+		goto exit;
+#ifdef TW_INCLUDE_CRYPTO
+	if (!UnMount(true))
+		goto exit;
+	if (Is_Decrypted && !Decrypted_Block_Device.empty()) {
+		if (delete_crypto_blk_dev((char*)("userdata")) != 0) {
+			LOGERR("Error deleting crypto block device, continuing anyway.\n");
+		}
+	}
+#endif
+	Decrypted_Block_Device = "";
+	Is_Decrypted = false;
+	Is_Encrypted = false;
+	if (Wipe(the_wipe_fs))
+		ret = base_partition->PostWipeEncryption();
+exit:
+	delete base_partition;
+	return ret;
+}
+
+void TWPartition::Check_FS_Type() {}
+'''
+
 
 class BuildFixes(unittest.TestCase):
     def setUp(self):
@@ -62,6 +100,7 @@ class BuildFixes(unittest.TestCase):
         self.put('bootable/recovery/gui/action.cpp', ACTION)
         self.put('bootable/recovery/etc/init.recovery.service22.rc', SERVICE)
         self.put('bootable/recovery/etc/Android.mk', ETC_MAKE)
+        self.put('bootable/recovery/partition.cpp', PARTITION)
 
     def tearDown(self): self.tmp.cleanup()
 
@@ -97,6 +136,30 @@ class BuildFixes(unittest.TestCase):
     def test_duplicate_or_changed_drm_defaults_refused(self):
         for changed in (DRM + '#define DEFAULT_NUM_LMS 2\n', DRM.replace('DEFAULT_NUM_LMS 2', 'DEFAULT_NUM_LMS 20')):
             with self.assertRaises(ValueError): fixes.one_plane(changed)
+
+    def test_format_context_conflicts_refused(self):
+        for changed in (
+            PARTITION.replace('Error deleting crypto block device', 'Mapping removal failed'),
+            PARTITION.replace('if (!UnMount(true))', 'if (!UnMount(false))'),
+            PARTITION.replace('if (Wipe(the_wipe_fs))', 'if (Wipe("ext4"))'),
+            PARTITION.replace('if (Wipe(the_wipe_fs))', 'if (Wipe(the_wipe_fs))\n\t\tWipe(the_wipe_fs);\n\tif (Wipe(the_wipe_fs))'),
+        ):
+            with self.subTest(changed=changed), self.assertRaises(ValueError):
+                fixes.format_userdata(changed)
+
+    def test_format_handler_with_mock_services(self):
+        cxx = shutil.which(os.environ.get('CXX', 'c++'))
+        if not cxx:
+            self.skipTest('C++ compiler required for format handler test')
+        fixes.prepare(self.root, self.tree)
+        text = (self.root / 'bootable/recovery/partition.cpp').read_text()
+        start = text.index('bool TWPartition::Wipe_Encryption() {')
+        end = text.index('void TWPartition::Check_FS_Type() {', start)
+        self.put('wipe_encryption.inc', text[start:end])
+        program = self.root / ('test-format.exe' if os.name == 'nt' else 'test-format')
+        subprocess.run([cxx, '-std=c++17', '-I', str(self.root), '-o', str(program),
+                        str(REPO / 'tests/test_format_data.cpp')], check=True)
+        subprocess.run([str(program)], cwd=self.root, check=True)
 
     def test_other_preload_refused(self):
         self.put('bootable/recovery/etc/init.recovery.service22.rc', SERVICE + '    setenv LD_PRELOAD /system/lib64/libother.so\n')

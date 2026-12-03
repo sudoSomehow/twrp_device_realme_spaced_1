@@ -68,10 +68,58 @@ def torch_preload(text):
     return text.replace(service, service + '\n' + PRELOAD, 1)
 
 
+def format_userdata(text):
+    # Only the full-format path, not recovery startup or the media-preserving wipe.
+    start = 'bool TWPartition::Wipe_Encryption() {'
+    end = 'void TWPartition::Check_FS_Type() {'
+    require(text.count(start) == text.count(end) == 1 and text.index(start) < text.index(end),
+            'OrangeFox full-format function boundaries changed')
+    before, rest = text.split(start)
+    body, after = rest.split(end)
+    before = replace_once(before,
+                          '#include <android-base/properties.h>\n#include <libsnapshot/snapshot.h>',
+                          '#include <android-base/properties.h>\n#include <android-base/scopeguard.h>\n'
+                          '#include <libsnapshot/snapshot.h>', 'format scope-guard include')
+    body = replace_once(body,
+                        '#endif\n\tBasePartition* base_partition = make_partition();',
+                        '''#endif
+	// spaced: mobicore can hold files open on /data after a lazy unmount.
+	bool restart_mobicore = false;
+	auto restore_mobicore = android::base::make_scope_guard([&] {
+		if (restart_mobicore && !android::base::SetProperty("ctl.start", "mobicore"))
+			LOGERR("spaced: failed to restart mobicore after Format Data.\\n");
+	});
+	if (Mount_Point == "/data") {
+		const auto state = android::base::GetProperty("init.svc.mobicore", "");
+		if (!state.empty() && state != "stopped") {
+			if (state != "stopping")
+				restart_mobicore = android::base::SetProperty("ctl.stop", "mobicore");
+			if ((state != "stopping" && !restart_mobicore) ||
+			    !android::base::WaitForProperty("init.svc.mobicore", "stopped", std::chrono::seconds(5))) {
+				gui_err("spaced_format_mobicore_stop_failed=Unable to stop mobicore before formatting Data.");
+				return false;
+			}
+		}
+	}
+	BasePartition* base_partition = make_partition();''', 'format service stop')
+    body = replace_once(body,
+                        '\t\t\tLOGERR("Error deleting crypto block device, continuing anyway.\\n");',
+                        '\t\t\tgui_err("spaced_format_crypto_busy=Unable to remove the userdata encryption mapping. "\n'
+                        '\t\t\t        "Data was not formatted.");\n\t\t\tgoto exit;', 'format mapper failure')
+    ordered = ('SetProperty("ctl.stop", "mobicore")', 'if (!base_partition->PreWipeEncryption())',
+               'if (!UnMount(true))', 'if (delete_crypto_blk_dev((char*)("userdata")) != 0)',
+               'spaced_format_crypto_busy=', 'Decrypted_Block_Device = "";', 'if (Wipe(the_wipe_fs))')
+    positions = [body.find(token) for token in ordered]
+    require(all(body.count(token) == 1 for token in ordered) and positions == sorted(positions),
+            'OrangeFox full-format order changed')
+    return before + start + body + end + after
+
+
 TRANSFORMS = {
     'bootable/recovery/minuitwrp/graphics_drm.cpp': one_plane,
     'bootable/recovery/gui/action.cpp': torch_paths,
     'bootable/recovery/etc/init.recovery.service22.rc': torch_preload,
+    'bootable/recovery/partition.cpp': format_userdata,
 }
 
 
@@ -126,7 +174,7 @@ def prepare(root, tree, verify=False):
         require(marker.get('schema') == SCHEMA and marker.get('source_sha256') == hashes and
                 marker.get('kernel_sha256') == KERNEL_HASHES, 'fix marker no longer matches the current source/kernel bundle')
         return
-    # All contexts have passed. Only these three source files and our marker change.
+    # All contexts have passed. Only the listed source files and our marker change.
     for path, before, after in plan:
         if before != after: path.write_bytes(after)
     marker = {'schema': SCHEMA, 'source_sha256': hashes, 'kernel_sha256': KERNEL_HASHES}
